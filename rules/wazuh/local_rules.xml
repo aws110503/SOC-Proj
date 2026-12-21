@@ -1,0 +1,71 @@
+<!-- Custom rules for the 3 attack scenarios -->
+<group name="soar-project,">
+
+  <!-- =======================================================
+       Scenario 1: SSH Brute Force (T1110.001)
+       Built-in rule 5763 handles basic SSH brute force.
+       This custom rule adds a higher-severity alert after
+       10 failed attempts in 120 seconds.
+       ======================================================= -->
+  <rule id="100100" level="12">
+    <if_matched_sid>5763</if_matched_sid>
+    <same_source_ip/>
+    <frequency>10</frequency>
+    <timeframe>120</timeframe>
+    <description>SOAR: Aggressive SSH brute force detected — $(srcip) exceeded 10 failures in 2 minutes [MITRE ATT&CK T1110.001]</description>
+    <mitre>
+      <id>T1110.001</id>
+    </mitre>
+    <group>authentication_failures,soar-scenario-1,</group>
+  </rule>
+
+  <!-- =======================================================
+       Scenario 2: Malware download + C2 callback
+       Triggers on suspicious outbound connections to known
+       malicious IPs/domains detected by Wazuh.
+       ======================================================= -->
+  <rule id="100200" level="12">
+    <if_sid>87100</if_sid>
+    <field name="data.action">allowed</field>
+    <description>SOAR: Potential C2 callback — outbound connection to threat-flagged destination [MITRE ATT&CK T1071.001]</description>
+    <mitre>
+      <id>T1071.001</id>
+    </mitre>
+    <group>malware,soar-scenario-2,</group>
+  </rule>
+
+  <rule id="100201" level="10">
+    <if_sid>554</if_sid>
+    <match>wget|curl|certutil|bitsadmin</match>
+    <description>SOAR: Suspicious file download tool execution detected [MITRE ATT&CK T1105]</description>
+    <mitre>
+      <id>T1105</id>
+    </mitre>
+    <group>malware,soar-scenario-2,</group>
+  </rule>
+
+  <!-- =======================================================
+       Scenario 3: Privilege escalation — unauthorized account
+       Detects new user creation + suspicious passwd/shadow
+       file modifications via FIM.
+       ======================================================= -->
+  <rule id="100300" level="12">
+    <if_sid>5901</if_sid>
+    <description>SOAR: New user account created — possible privilege escalation [MITRE ATT&CK T1136.001]</description>
+    <mitre>
+      <id>T1136.001</id>
+    </mitre>
+    <group>privilege_escalation,soar-scenario-3,</group>
+  </rule>
+
+  <rule id="100301" level="12">
+    <if_sid>550,553</if_sid>
+    <match>/etc/passwd|/etc/shadow|/etc/sudoers</match>
+    <description>SOAR: Critical identity file modified — possible credential manipulation [MITRE ATT&CK T1078]</description>
+    <mitre>
+      <id>T1078</id>
+    </mitre>
+    <group>privilege_escalation,soar-scenario-3,</group>
+  </rule>
+
+</group>

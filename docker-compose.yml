@@ -1,0 +1,481 @@
+version: "3.8"
+
+# ============================================================
+# SOAR Mini-Project — Unified SOC Stack
+# ============================================================
+#
+# Architecture:
+#   EDR/SIEM:      Wazuh Manager + Indexer + Dashboard         (TP5)
+#   SOAR:          Shuffle (Workflow A) + n8n (Workflow B)      (TP1/TP2)
+#   AI-SOAR:       Tracecat + Ollama/Qwen                      (TP6)
+#   TI/Enrichment: Cortex (OTX, AbuseIPDB, CIRCL, IP-API)     (TP3/TP4)
+#   Incidents:     TheHive 5                                    (TP4)
+#   Supporting:    Elasticsearch, Cassandra, MinIO, Redis, Mailpit
+#
+# Startup order:
+#   1. docker compose up -d elasticsearch cassandra minio redis
+#   2. Wait ~60s for backends to initialise
+#   3. docker compose up -d  (starts everything else)
+#
+# Requirements: Docker 24+, 16 GB RAM minimum
+# ============================================================
+
+networks:
+  soar-net:
+    driver: bridge
+
+volumes:
+  wazuh_manager_data:
+  wazuh_manager_etc:
+  wazuh_manager_logs:
+  wazuh_indexer_data:
+  elasticsearch_data:
+  cassandra_data:
+  minio_data:
+  thehive_data:
+  cortex_data:
+  n8n_data:
+  shuffle_backend_data:
+  shuffle_opensearch_data:
+  tracecat_db_data:
+  ollama_data:
+  redis_data:
+
+services:
+
+  # ===========================================================
+  # EDR / SIEM — Wazuh (TP5)
+  # ===========================================================
+
+  wazuh-manager:
+    image: wazuh/wazuh-manager:4.9.2
+    hostname: wazuh.manager
+    restart: unless-stopped
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile: { soft: 655360, hard: 655360 }
+    ports:
+      - "1514:1514"       # Agent connection (TCP)
+      - "1515:1515"       # Agent enrollment
+      - "514:514/udp"     # Syslog collector
+      - "55000:55000"     # Wazuh REST API
+    environment:
+      INDEXER_URL: https://wazuh-indexer:9200
+      INDEXER_USERNAME: admin
+      INDEXER_PASSWORD: ${WAZUH_INDEXER_PASSWORD}
+      FILEBEAT_SSL_VERIFICATION_MODE: none
+      API_USERNAME: wazuh-wui
+      API_PASSWORD: ${WAZUH_API_PASSWORD}
+    volumes:
+      - wazuh_manager_data:/var/ossec/data
+      - wazuh_manager_etc:/var/ossec/etc
+      - wazuh_manager_logs:/var/ossec/logs
+      - ./configs/wazuh/wazuh_manager/ossec.conf:/wazuh-config-mount/etc/ossec.conf
+      - ./rules/wazuh/local_rules.xml:/var/ossec/etc/rules/local_rules.xml
+      - ./configs/wazuh/wazuh_manager/custom-thehive.py:/var/ossec/integrations/custom-thehive.py
+    networks:
+      - soar-net
+    depends_on:
+      wazuh-indexer:
+        condition: service_healthy
+
+  wazuh-indexer:
+    image: wazuh/wazuh-indexer:4.9.2
+    hostname: wazuh.indexer
+    restart: unless-stopped
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile: { soft: 65536, hard: 65536 }
+    ports:
+      - "9200:9200"       # OpenSearch API
+    environment:
+      OPENSEARCH_JAVA_OPTS: "-Xms1g -Xmx1g"
+      bootstrap.memory_lock: "true"
+      discovery.type: single-node
+      plugins.security.disabled: "true"
+    volumes:
+      - wazuh_indexer_data:/var/lib/wazuh-indexer
+    networks:
+      - soar-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200 | grep -q 'wazuh-indexer'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  wazuh-dashboard:
+    image: wazuh/wazuh-dashboard:4.9.2
+    hostname: wazuh.dashboard
+    restart: unless-stopped
+    ports:
+      - "5601:5601"       # Wazuh Dashboard UI
+    environment:
+      INDEXER_USERNAME: admin
+      INDEXER_PASSWORD: ${WAZUH_INDEXER_PASSWORD}
+      WAZUH_API_URL: https://wazuh-manager
+      DASHBOARD_USERNAME: kibanaserver
+      DASHBOARD_PASSWORD: ${WAZUH_DASHBOARD_PASSWORD}
+      API_USERNAME: wazuh-wui
+      API_PASSWORD: ${WAZUH_API_PASSWORD}
+      SERVER_SSL_ENABLED: "false"
+      OPENSEARCH_HOSTS: http://wazuh-indexer:9200
+    networks:
+      - soar-net
+    depends_on:
+      wazuh-indexer:
+        condition: service_healthy
+      wazuh-manager:
+        condition: service_started
+
+  # ===========================================================
+  # Incident Management backends — Elasticsearch, Cassandra, MinIO
+  # ===========================================================
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:7.17.18
+    hostname: elasticsearch
+    restart: unless-stopped
+    ports:
+      - "9201:9200"       # Mapped to 9201 to avoid clash with Wazuh Indexer
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms1g -Xmx1g"
+      cluster.name: soar-es
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    networks:
+      - soar-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  cassandra:
+    image: cassandra:4.1
+    hostname: cassandra
+    restart: unless-stopped
+    ports:
+      - "9042:9042"
+    environment:
+      CASSANDRA_CLUSTER_NAME: "soar-thehive"
+      MAX_HEAP_SIZE: "1G"
+      HEAP_NEWSIZE: "256M"
+    volumes:
+      - cassandra_data:/var/lib/cassandra
+    networks:
+      - soar-net
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'describe cluster'"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+
+  minio:
+    image: quay.io/minio/minio
+    hostname: minio
+    restart: unless-stopped
+    ports:
+      - "9002:9000"       # MinIO API (9000 remapped to avoid conflicts)
+      - "9003:9001"       # MinIO Console
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    networks:
+      - soar-net
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:9000/minio/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ===========================================================
+  # Incident Management — TheHive 5 (TP4)
+  # ===========================================================
+
+  thehive:
+    image: strangebee/thehive:5.2
+    hostname: thehive
+    restart: unless-stopped
+    ports:
+      - "9000:9000"       # TheHive Web UI
+    environment:
+      TH_SECRET: ${THEHIVE_SECRET}
+      TH_NO_CONFIG: "1"
+    volumes:
+      - thehive_data:/opt/thp/thehive/data
+      - ./configs/thehive/application.conf:/etc/thehive/application.conf
+    networks:
+      - soar-net
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      cassandra:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      cortex:
+        condition: service_started
+
+  # ===========================================================
+  # Enrichment — Cortex 3 (TP3/TP4)
+  # Analyzers: OTXQuery, AbuseIPDB, CIRCLHashlookup, IP-API
+  # Responders: Mailer, Wazuh FirewallDrop
+  # ===========================================================
+
+  cortex:
+    image: thehiveproject/cortex:3.1.8
+    hostname: cortex
+    restart: unless-stopped
+    ports:
+      - "9001:9001"       # Cortex Web UI
+    environment:
+      job_directory: /opt/cortex/jobs
+    volumes:
+      - cortex_data:/opt/cortex/data
+      - ./configs/cortex/application.conf:/etc/cortex/application.conf
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - soar-net
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+
+  # ===========================================================
+  # Conventional SOAR — n8n (TP1/TP2 — Workflow B)
+  # ===========================================================
+
+  n8n:
+    image: n8nio/n8n
+    hostname: n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"       # n8n Web UI
+    environment:
+      N8N_BASIC_AUTH_ACTIVE: "true"
+      N8N_BASIC_AUTH_USER: ${N8N_BASIC_AUTH_USER}
+      N8N_BASIC_AUTH_PASSWORD: ${N8N_BASIC_AUTH_PASSWORD}
+      WEBHOOK_URL: http://n8n:5678/
+      GENERIC_TIMEZONE: Europe/Paris
+    volumes:
+      - n8n_data:/home/node/.n8n
+    networks:
+      - soar-net
+
+  # ===========================================================
+  # Conventional SOAR — Shuffle (TP1/TP2 — Workflow A)
+  # ===========================================================
+
+  shuffle-backend:
+    image: ghcr.io/shuffle/shuffle-backend:latest
+    hostname: shuffle-backend
+    restart: unless-stopped
+    ports:
+      - "5001:5001"       # Shuffle Backend API
+    environment:
+      SHUFFLE_APP_HOTLOAD_FOLDER: /shuffle-apps
+      SHUFFLE_FILE_LOCATION: /shuffle-files
+      SHUFFLE_OPENSEARCH_URL: http://shuffle-opensearch:9200
+      SHUFFLE_DEFAULT_USERNAME: ${SHUFFLE_DEFAULT_USERNAME}
+      SHUFFLE_DEFAULT_PASSWORD: ${SHUFFLE_DEFAULT_PASSWORD}
+      SHUFFLE_DEFAULT_APIKEY: shuffle-soar-project-api-key
+    volumes:
+      - shuffle_backend_data:/shuffle-files
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - soar-net
+    depends_on:
+      shuffle-opensearch:
+        condition: service_healthy
+
+  shuffle-frontend:
+    image: ghcr.io/shuffle/shuffle-frontend:latest
+    hostname: shuffle-frontend
+    restart: unless-stopped
+    ports:
+      - "3443:80"         # Shuffle Web UI
+      - "3444:443"
+    environment:
+      BACKEND_HOSTNAME: shuffle-backend
+    networks:
+      - soar-net
+    depends_on:
+      - shuffle-backend
+
+  shuffle-orborus:
+    image: ghcr.io/shuffle/shuffle-orborus:latest
+    hostname: shuffle-orborus
+    restart: unless-stopped
+    environment:
+      SHUFFLE_APP_SDK_TIMEOUT: 300
+      SHUFFLE_ORBORUS_EXECUTION_CONCURRENCY: 5
+      BASE_URL: http://shuffle-backend:5001
+      DOCKER_API_VERSION: "1.40"
+      ENVIRONMENT_NAME: Shuffle
+      ORG_ID: Shuffle
+      CLEANUP: "true"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - soar-net
+    depends_on:
+      - shuffle-backend
+
+  shuffle-opensearch:
+    image: opensearchproject/opensearch:2.14.0
+    hostname: shuffle-opensearch
+    restart: unless-stopped
+    environment:
+      discovery.type: single-node
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+      plugins.security.disabled: "true"
+    volumes:
+      - shuffle_opensearch_data:/usr/share/opensearch/data
+    networks:
+      - soar-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  # ===========================================================
+  # AI-Augmented SOAR — Tracecat + Ollama (TP6)
+  # ===========================================================
+
+  tracecat-db:
+    image: postgres:15
+    hostname: tracecat-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: tracecat
+      POSTGRES_USER: tracecat
+      POSTGRES_PASSWORD: ${TRACECAT_DB_PASSWORD}
+    volumes:
+      - tracecat_db_data:/var/lib/postgresql/data
+    networks:
+      - soar-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tracecat"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  tracecat-temporal:
+    image: temporalio/auto-setup:latest
+    hostname: tracecat-temporal
+    restart: unless-stopped
+    environment:
+      DB: postgresql
+      DB_PORT: 5432
+      POSTGRES_USER: tracecat
+      POSTGRES_PWD: ${TRACECAT_DB_PASSWORD}
+      POSTGRES_SEEDS: tracecat-db
+      DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/development-sql.yaml
+    networks:
+      - soar-net
+    depends_on:
+      tracecat-db:
+        condition: service_healthy
+
+  tracecat-api:
+    image: ghcr.io/tracecathq/tracecat:latest
+    hostname: tracecat-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"       # Tracecat API
+    environment:
+      TRACECAT__DB_URI: postgresql+psycopg://tracecat:${TRACECAT_DB_PASSWORD}@tracecat-db:5432/tracecat
+      TRACECAT__SERVICE_KEY: ${TRACECAT_SERVICE_KEY}
+      TRACECAT__SIGNING_SECRET: ${TRACECAT_SIGNING_SECRET}
+      TRACECAT__PUBLIC_API_URL: http://localhost:8000
+      TRACECAT__PUBLIC_APP_URL: http://localhost:3000
+      TEMPORAL__CLUSTER_URL: tracecat-temporal:7233
+      OLLAMA__API_URL: http://ollama:11434
+    command: ["api"]
+    networks:
+      - soar-net
+    depends_on:
+      tracecat-db:
+        condition: service_healthy
+      tracecat-temporal:
+        condition: service_started
+
+  tracecat-worker:
+    image: ghcr.io/tracecathq/tracecat:latest
+    hostname: tracecat-worker
+    restart: unless-stopped
+    environment:
+      TRACECAT__DB_URI: postgresql+psycopg://tracecat:${TRACECAT_DB_PASSWORD}@tracecat-db:5432/tracecat
+      TRACECAT__SERVICE_KEY: ${TRACECAT_SERVICE_KEY}
+      TRACECAT__SIGNING_SECRET: ${TRACECAT_SIGNING_SECRET}
+      TEMPORAL__CLUSTER_URL: tracecat-temporal:7233
+      OLLAMA__API_URL: http://ollama:11434
+    command: ["worker"]
+    networks:
+      - soar-net
+    depends_on:
+      tracecat-db:
+        condition: service_healthy
+      tracecat-temporal:
+        condition: service_started
+
+  tracecat-ui:
+    image: ghcr.io/tracecathq/tracecat-ui:latest
+    hostname: tracecat-ui
+    restart: unless-stopped
+    ports:
+      - "3000:3000"       # Tracecat Web UI
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+      NEXT_PUBLIC_APP_URL: http://localhost:3000
+      NEXT_SERVER_API_URL: http://tracecat-api:8000
+    networks:
+      - soar-net
+    depends_on:
+      - tracecat-api
+
+  ollama:
+    image: ollama/ollama
+    hostname: ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"     # Ollama API
+    volumes:
+      - ollama_data:/root/.ollama
+    networks:
+      - soar-net
+
+  # ===========================================================
+  # Supporting — Redis, Mailpit
+  # ===========================================================
+
+  redis:
+    image: redis:7-alpine
+    hostname: redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"       # Redis (idempotency — TP2)
+    volumes:
+      - redis_data:/data
+    networks:
+      - soar-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  mailpit:
+    image: axllent/mailpit
+    hostname: mailpit
+    restart: unless-stopped
+    ports:
+      - "1025:1025"       # SMTP
+      - "8025:8025"       # Web UI
+    networks:
+      - soar-net
