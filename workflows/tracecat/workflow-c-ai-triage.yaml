@@ -1,0 +1,249 @@
+# ============================================================
+# Workflow C: AI-Augmented Triage — Privilege Escalation
+# Scenario 3: T1136.001 (Create Account) + T1078 (Valid Accounts)
+# Platform: Tracecat + Ollama (Qwen 2.5)
+# Patterns: AI analysis, human-in-the-loop approval
+# ============================================================
+
+title: "WF-C: Privilege Escalation — AI Triage & Containment"
+description: >
+  Receives Wazuh alerts for new account creation or critical identity
+  file modifications (rules 100300/100301). An AI model (Qwen via Ollama)
+  analyzes the alert context and produces a structured verdict. A human
+  analyst reviews the AI recommendation before containment executes.
+
+entrypoint: receive_alert
+
+triggers:
+  - id: wazuh_webhook
+    type: webhook
+    config:
+      path: /wf-c-priv-escalation
+      method: POST
+
+actions:
+  # --- Step 1: Receive and parse the Wazuh alert ---
+  receive_alert:
+    title: "1. Receive Wazuh Alert"
+    description: "Parse incoming Wazuh alert JSON for privilege escalation indicators."
+    type: core.transform.reshape
+    args:
+      value:
+        alert_id: "{{ .trigger.body.id }}"
+        timestamp: "{{ .trigger.body.timestamp }}"
+        agent_name: "{{ .trigger.body.agent.name }}"
+        agent_id: "{{ .trigger.body.agent.id }}"
+        rule_id: "{{ .trigger.body.rule.id }}"
+        rule_desc: "{{ .trigger.body.rule.description }}"
+        rule_level: "{{ .trigger.body.rule.level }}"
+        mitre_ids: "{{ .trigger.body.rule.mitre.id }}"
+        src_user: "{{ .trigger.body.data.srcuser | default 'unknown' }}"
+        dst_user: "{{ .trigger.body.data.dstuser | default 'unknown' }}"
+        changed_file: "{{ .trigger.body.syscheck.path | default '' }}"
+        full_log: "{{ .trigger.body.full_log }}"
+    next: ai_triage
+
+  # --- Step 2: AI Triage via Ollama/Qwen ---
+  ai_triage:
+    title: "2. AI Triage (Ollama/Qwen)"
+    description: >
+      Send the alert context to the local LLM for analysis. The model
+      returns a structured JSON verdict with technique classification,
+      severity assessment, and recommended containment action.
+    type: core.http.request
+    args:
+      url: "http://ollama:11434/api/chat"
+      method: POST
+      headers:
+        Content-Type: application/json
+      payload:
+        model: "qwen2.5:7b"
+        stream: false
+        format: json
+        messages:
+          - role: system
+            content: |
+              You are a SOC analyst AI assistant. Analyze security alerts and
+              return a JSON object with exactly these fields:
+              {
+                "verdict": "malicious" | "suspicious" | "benign",
+                "confidence": 0.0-1.0,
+                "technique": "MITRE ATT&CK technique ID",
+                "technique_name": "Human-readable technique name",
+                "tactic": "MITRE ATT&CK tactic",
+                "summary": "One-paragraph analysis of the alert",
+                "recommended_action": "block_account" | "disable_account" | "monitor" | "ignore",
+                "urgency": "critical" | "high" | "medium" | "low",
+                "iocs": ["list of IOCs extracted from the alert"]
+              }
+              Be precise. Base your analysis only on the provided alert data.
+          - role: user
+            content: |
+              Analyze this Wazuh security alert:
+
+              Rule ID: {{ .steps.receive_alert.result.rule_id }}
+              Rule Description: {{ .steps.receive_alert.result.rule_desc }}
+              Rule Level: {{ .steps.receive_alert.result.rule_level }}
+              MITRE IDs: {{ .steps.receive_alert.result.mitre_ids }}
+              Agent: {{ .steps.receive_alert.result.agent_name }}
+              Source User: {{ .steps.receive_alert.result.src_user }}
+              Destination User: {{ .steps.receive_alert.result.dst_user }}
+              Changed File: {{ .steps.receive_alert.result.changed_file }}
+              Full Log: {{ .steps.receive_alert.result.full_log }}
+    next: parse_ai_response
+
+  # --- Step 3: Parse AI response ---
+  parse_ai_response:
+    title: "3. Parse AI Verdict"
+    description: "Extract the structured JSON from the LLM response."
+    type: core.transform.reshape
+    args:
+      value:
+        alert: "{{ .steps.receive_alert.result }}"
+        ai_verdict: "{{ .steps.ai_triage.result.message.content | fromjson }}"
+    next: check_verdict
+
+  # --- Step 4: Decision gate ---
+  check_verdict:
+    title: "4. Verdict Decision"
+    description: "Route based on AI verdict: malicious/suspicious → human approval, benign → log only."
+    type: core.condition.compare
+    args:
+      lhs: "{{ .steps.parse_ai_response.result.ai_verdict.verdict }}"
+      operator: "ne"
+      rhs: "benign"
+    branches:
+      true: human_approval
+      false: log_benign
+
+  # --- Step 5: Human-in-the-loop approval ---
+  human_approval:
+    title: "5. Human Approval (SOC Analyst)"
+    description: >
+      Present the AI analysis to a human analyst for review before
+      executing containment. The analyst can approve, modify, or reject
+      the recommended action. Pattern: human-in-the-loop.
+    type: core.workflow.approval
+    args:
+      title: "AI recommends action for privilege escalation alert"
+      message: |
+        **Alert:** {{ .steps.parse_ai_response.result.alert.rule_desc }}
+        **Agent:** {{ .steps.parse_ai_response.result.alert.agent_name }}
+        **Source User:** {{ .steps.parse_ai_response.result.alert.src_user }}
+        **Target User:** {{ .steps.parse_ai_response.result.alert.dst_user }}
+
+        ---
+        **AI Verdict:** {{ .steps.parse_ai_response.result.ai_verdict.verdict }}
+        (confidence: {{ .steps.parse_ai_response.result.ai_verdict.confidence }})
+
+        **AI Summary:** {{ .steps.parse_ai_response.result.ai_verdict.summary }}
+
+        **Recommended Action:** {{ .steps.parse_ai_response.result.ai_verdict.recommended_action }}
+        **Urgency:** {{ .steps.parse_ai_response.result.ai_verdict.urgency }}
+        **MITRE:** {{ .steps.parse_ai_response.result.ai_verdict.technique }}
+        — {{ .steps.parse_ai_response.result.ai_verdict.technique_name }}
+
+        ---
+        **Approve containment action?**
+      timeout_seconds: 600
+    branches:
+      approved: execute_containment
+      rejected: log_rejected
+
+  # --- Step 6: Execute containment ---
+  execute_containment:
+    title: "6. Execute Containment"
+    description: >
+      Disable or lock the suspicious account via Wazuh active response
+      or direct system command. The specific action depends on the AI
+      recommendation (approved by the analyst).
+    type: core.http.request
+    args:
+      url: "https://wazuh-manager:55000/active-response"
+      method: PUT
+      headers:
+        Content-Type: application/json
+        Authorization: "Bearer {{ .secrets.WAZUH_API_TOKEN }}"
+      payload:
+        command: "disable-account0"
+        arguments:
+          - "{{ .steps.parse_ai_response.result.alert.dst_user }}"
+        alert:
+          data:
+            srcuser: "{{ .steps.parse_ai_response.result.alert.src_user }}"
+            dstuser: "{{ .steps.parse_ai_response.result.alert.dst_user }}"
+    next: create_thehive_case
+
+  # --- Step 7: Create TheHive case ---
+  create_thehive_case:
+    title: "7. TheHive — Create Case"
+    description: "Create an incident case with AI analysis and human approval trace."
+    type: core.http.request
+    args:
+      url: "http://thehive:9000/api/v1/case"
+      method: POST
+      headers:
+        Content-Type: application/json
+        Authorization: "Bearer {{ .secrets.THEHIVE_API_KEY }}"
+      payload:
+        title: "[WF-C] Privilege Escalation on {{ .steps.parse_ai_response.result.alert.agent_name }}"
+        description: |
+          **Automated case from Workflow C (AI-augmented)**
+
+          ## Alert Details
+          - **Rule:** {{ .steps.parse_ai_response.result.alert.rule_id }} — {{ .steps.parse_ai_response.result.alert.rule_desc }}
+          - **Agent:** {{ .steps.parse_ai_response.result.alert.agent_name }}
+          - **Source User:** {{ .steps.parse_ai_response.result.alert.src_user }}
+          - **Target User:** {{ .steps.parse_ai_response.result.alert.dst_user }}
+
+          ## AI Analysis
+          - **Verdict:** {{ .steps.parse_ai_response.result.ai_verdict.verdict }}
+          - **Confidence:** {{ .steps.parse_ai_response.result.ai_verdict.confidence }}
+          - **Summary:** {{ .steps.parse_ai_response.result.ai_verdict.summary }}
+          - **MITRE ATT&CK:** {{ .steps.parse_ai_response.result.ai_verdict.technique }} ({{ .steps.parse_ai_response.result.ai_verdict.tactic }})
+
+          ## Actions Taken
+          - Human approval: **APPROVED**
+          - Containment: Account {{ .steps.parse_ai_response.result.alert.dst_user }} disabled
+        severity: 3
+        tlp: 2
+        pap: 2
+        tags:
+          - wazuh
+          - privilege-escalation
+          - ai-triage
+          - workflow-c
+          - "mitre:T1136.001"
+          - "mitre:T1078"
+          - automated
+
+  # --- Fallback: benign verdict ---
+  log_benign:
+    title: "4b. Log Benign"
+    description: "AI classified as benign. Log for audit trail, no action."
+    type: core.transform.reshape
+    args:
+      value:
+        status: "benign_dismissed"
+        alert_id: "{{ .steps.receive_alert.result.alert_id }}"
+        ai_verdict: "{{ .steps.parse_ai_response.result.ai_verdict.verdict }}"
+
+  # --- Fallback: analyst rejected ---
+  log_rejected:
+    title: "5b. Log Rejected"
+    description: "Human analyst rejected the AI recommendation."
+    type: core.transform.reshape
+    args:
+      value:
+        status: "analyst_rejected"
+        alert_id: "{{ .steps.receive_alert.result.alert_id }}"
+        ai_verdict: "{{ .steps.parse_ai_response.result.ai_verdict.verdict }}"
+        note: "Analyst overrode AI recommendation. Alert logged for review."
+
+# ============================================================
+# Pattern Summary
+# ============================================================
+# AI Analysis:         Ollama/Qwen produces structured JSON verdict
+# Human-in-the-loop:   Analyst must approve before containment executes
+# MITRE ATT&CK:        T1136.001 (Create Account), T1078 (Valid Accounts)
+# ============================================================

@@ -1,0 +1,241 @@
+{
+  "name": "WF-B: Malware C2 — Hash & IP Enrichment",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "wf-b-malware-c2",
+        "responseMode": "lastNode"
+      },
+      "id": "node-webhook",
+      "name": "1. Webhook — Receive Wazuh Alert",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [220, 300],
+      "notes": "Receives Wazuh alerts for rules 100200 (C2 callback) and 100201 (suspicious download tool)."
+    },
+    {
+      "parameters": {
+        "jsCode": "const alert = $input.first().json;\nreturn [{\n  json: {\n    src_ip: alert.data?.srcip || 'unknown',\n    dst_ip: alert.data?.dstip || 'unknown',\n    file_hash: alert.syscheck?.sha256 || alert.data?.sha256 || '',\n    file_path: alert.syscheck?.path || alert.data?.path || '',\n    agent_name: alert.agent?.name || 'unknown',\n    agent_id: alert.agent?.id || '0',\n    rule_id: alert.rule?.id || '0',\n    rule_desc: alert.rule?.description || '',\n    rule_level: alert.rule?.level || 0,\n    mitre_ids: alert.rule?.mitre?.id || [],\n    timestamp: alert.timestamp || new Date().toISOString(),\n    alert_id: alert.id || 'unknown'\n  }\n}];"
+      },
+      "id": "node-extract",
+      "name": "2. Extract Observables",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 300],
+      "notes": "Extracts IPs, hash, file path, MITRE IDs from the Wazuh alert."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.file_hash }}",
+              "operation": "isNotEmpty"
+            }
+          ]
+        }
+      },
+      "id": "node-has-hash",
+      "name": "3. Has File Hash?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [660, 300],
+      "notes": "Branch: if we have a file hash, enrich it; otherwise skip to IP enrichment only."
+    },
+    {
+      "parameters": {
+        "url": "http://cortex:9001/api/analyzer/CIRCLHashlookup_1_0/run",
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "data", "value": "={{ $json.file_hash }}" },
+            { "name": "dataType", "value": "hash" },
+            { "name": "tlp", "value": "2" }
+          ]
+        },
+        "options": {
+          "timeout": 5000,
+          "retry": {
+            "maxRetries": 3,
+            "retryInterval": 2000
+          }
+        }
+      },
+      "id": "node-circl-hash",
+      "name": "4a. Cortex — CIRCL Hashlookup",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [880, 200],
+      "notes": "Pattern: retries (3x, 2s interval) + timeout (5s). Enriches file hash via CIRCL."
+    },
+    {
+      "parameters": {
+        "url": "http://cortex:9001/api/analyzer/OTXQuery_1_0/run",
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            { "name": "data", "value": "={{ $json.dst_ip || $json.src_ip }}" },
+            { "name": "dataType", "value": "ip" },
+            { "name": "tlp", "value": "2" }
+          ]
+        },
+        "options": {
+          "timeout": 5000,
+          "retry": {
+            "maxRetries": 3,
+            "retryInterval": 2000
+          }
+        }
+      },
+      "id": "node-otx-ip",
+      "name": "4b. Cortex — OTX IP Lookup",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [880, 400],
+      "notes": "Pattern: retries (3x) + timeout (5s). Enriches destination/C2 IP via OTX."
+    },
+    {
+      "parameters": {
+        "jsCode": "const circl = $('4a. Cortex — CIRCL Hashlookup').first()?.json || {};\nconst otx = $('4b. Cortex — OTX IP Lookup').first()?.json || {};\nconst obs = $('2. Extract Observables').first().json;\n\nconst hashKnown = circl?.report?.KnownMalicious === true || circl?.report?.hashlookup_is_known === true;\nconst otxPulses = otx?.report?.pulse_count || 0;\nconst threatScore = (hashKnown ? 50 : 0) + Math.min(otxPulses * 10, 50);\n\nreturn [{\n  json: {\n    ...obs,\n    hash_known_malicious: hashKnown,\n    circl_result: circl?.report || null,\n    otx_pulse_count: otxPulses,\n    otx_result: otx?.report || null,\n    threat_score: threatScore,\n    verdict: threatScore >= 50 ? 'malicious' : threatScore >= 25 ? 'suspicious' : 'clean'\n  }\n}];"
+      },
+      "id": "node-merge",
+      "name": "5. Merge & Score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, 300],
+      "notes": "Combines CIRCL + OTX results into a unified threat score (0-100)."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.verdict }}",
+              "operation": "notEqual",
+              "value2": "clean"
+            }
+          ]
+        }
+      },
+      "id": "node-decision",
+      "name": "6. Threat Decision",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1320, 300],
+      "notes": "If verdict is malicious or suspicious → create TheHive case. Otherwise log and discard."
+    },
+    {
+      "parameters": {
+        "url": "http://thehive:9000/api/v1/case",
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"title\": \"[WF-B] Malware/C2 detected on {{ $json.agent_name }}\",\n  \"description\": \"**Agent:** {{ $json.agent_name }} ({{ $json.agent_id }})\\n**Rule:** {{ $json.rule_id }} — {{ $json.rule_desc }}\\n**Verdict:** {{ $json.verdict }} (score: {{ $json.threat_score }}/100)\\n\\n**File:** {{ $json.file_path }}\\n**Hash (SHA-256):** {{ $json.file_hash }}\\n**Hash known malicious:** {{ $json.hash_known_malicious }}\\n\\n**Destination IP:** {{ $json.dst_ip }}\\n**OTX Pulses:** {{ $json.otx_pulse_count }}\\n\\n**MITRE ATT&CK:** {{ $json.mitre_ids }}\\n\\n---\\nAutomated by n8n Workflow B.\",\n  \"severity\": 3,\n  \"tlp\": 2,\n  \"pap\": 2,\n  \"tags\": [\"wazuh\", \"malware\", \"c2\", \"workflow-b\", \"automated\"]\n}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "node-thehive-case",
+      "name": "7. TheHive — Create Case",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1540, 200],
+      "notes": "Creates a TheHive case with all enrichment data and MITRE mapping."
+    },
+    {
+      "parameters": {
+        "url": "http://thehive:9000/api/v1/case/{{ $json.id }}/observable",
+        "method": "POST",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "=[\n  { \"dataType\": \"ip\", \"data\": \"{{ $('2. Extract Observables').first().json.dst_ip }}\", \"message\": \"C2 destination IP\", \"tags\": [\"c2\", \"otx\"], \"ioc\": true },\n  { \"dataType\": \"hash\", \"data\": \"{{ $('2. Extract Observables').first().json.file_hash }}\", \"message\": \"Malware file hash\", \"tags\": [\"malware\", \"circl\"], \"ioc\": true }\n]"
+      },
+      "id": "node-add-observables",
+      "name": "7b. Add Observables to Case",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1760, 200],
+      "notes": "Adds IP and hash as IOC observables to the case for further analysis."
+    },
+    {
+      "parameters": {
+        "jsCode": "console.log('CLEAN:', JSON.stringify($json));\nreturn [{ json: { status: 'discarded', reason: 'clean_verdict', ip: $json.dst_ip, hash: $json.file_hash } }];"
+      },
+      "id": "node-discard",
+      "name": "6b. Log Clean — Discard",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1540, 420],
+      "notes": "Threat score below threshold. Log and discard."
+    },
+    {
+      "parameters": {
+        "jsCode": "const error = $input.first().json;\nconsole.error('DLQ:', JSON.stringify(error));\nreturn [{ json: { dlq: true, error: error.message || 'Unknown enrichment error', timestamp: new Date().toISOString() } }];"
+      },
+      "id": "node-dlq",
+      "name": "DLQ — Enrichment Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, 520],
+      "notes": "Pattern: Dead Letter Queue. Catches enrichment failures after all retries exhausted."
+    }
+  ],
+  "connections": {
+    "1. Webhook — Receive Wazuh Alert": {
+      "main": [[ { "node": "2. Extract Observables", "type": "main", "index": 0 } ]]
+    },
+    "2. Extract Observables": {
+      "main": [[ { "node": "3. Has File Hash?", "type": "main", "index": 0 } ]]
+    },
+    "3. Has File Hash?": {
+      "main": [
+        [ { "node": "4a. Cortex — CIRCL Hashlookup", "type": "main", "index": 0 },
+          { "node": "4b. Cortex — OTX IP Lookup", "type": "main", "index": 0 } ],
+        [ { "node": "4b. Cortex — OTX IP Lookup", "type": "main", "index": 0 } ]
+      ]
+    },
+    "4a. Cortex — CIRCL Hashlookup": {
+      "main": [[ { "node": "5. Merge & Score", "type": "main", "index": 0 } ]]
+    },
+    "4b. Cortex — OTX IP Lookup": {
+      "main": [[ { "node": "5. Merge & Score", "type": "main", "index": 0 } ]]
+    },
+    "5. Merge & Score": {
+      "main": [[ { "node": "6. Threat Decision", "type": "main", "index": 0 } ]]
+    },
+    "6. Threat Decision": {
+      "main": [
+        [ { "node": "7. TheHive — Create Case", "type": "main", "index": 0 } ],
+        [ { "node": "6b. Log Clean — Discard", "type": "main", "index": 0 } ]
+      ]
+    },
+    "7. TheHive — Create Case": {
+      "main": [[ { "node": "7b. Add Observables to Case", "type": "main", "index": 0 } ]]
+    }
+  },
+  "settings": {
+    "executionTimeout": 60,
+    "timezone": "Europe/Paris",
+    "errorWorkflow": "DLQ — Enrichment Failure"
+  },
+  "meta": {
+    "patterns": {
+      "retries": "CIRCL + OTX HTTP nodes: maxRetries=3, retryInterval=2000ms",
+      "timeout": "All HTTP nodes: 5s timeout. Workflow-level: 60s execution timeout",
+      "dead_letter_queue": "Error workflow catches all unhandled failures for manual review"
+    },
+    "mitre_attack": ["T1204.002", "T1105", "T1071.001"],
+    "scenario": "Scenario 2 — Malware download + C2 callback"
+  }
+}

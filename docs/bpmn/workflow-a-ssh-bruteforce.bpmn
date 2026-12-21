@@ -1,0 +1,152 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+             xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+             xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+             id="Definitions_WFA"
+             targetNamespace="http://soar-project/bpmn/wf-a">
+
+  <process id="WF_A_SSH_BruteForce" name="WF-A: SSH Brute Force — IP Enrichment &amp; Block" isExecutable="false">
+
+    <!-- Start Event: Wazuh Webhook -->
+    <startEvent id="start" name="Wazuh Alert&#10;(rule 100100)">
+      <messageEventDefinition />
+    </startEvent>
+
+    <!-- Task: Extract Source IP -->
+    <task id="extract_ip" name="Extract Source IP&#10;from alert JSON" />
+
+    <!-- Task: Idempotency Check -->
+    <task id="idem_check" name="Idempotency Check&#10;SHA-256 + Redis SET NX">
+      <documentation>Pattern: Idempotency — compute SHA-256(src_ip + rule_id + date), store in Redis with SET NX and 24h TTL.</documentation>
+    </task>
+
+    <!-- Gateway: Already processed? -->
+    <exclusiveGateway id="gw_idem" name="Already&#10;processed?" />
+
+    <!-- Parallel Gateway: Enrich in parallel -->
+    <parallelGateway id="gw_enrich_fork" name="Parallel&#10;Enrichment" />
+
+    <!-- Task: AbuseIPDB -->
+    <task id="enrich_abuseipdb" name="Cortex: AbuseIPDB&#10;(retries: 3, timeout: 5s)">
+      <documentation>Pattern: Retries (3 attempts, 1s/2s/4s backoff) + Timeout (5s per call, 15s deadline)</documentation>
+    </task>
+
+    <!-- Task: OTX -->
+    <task id="enrich_otx" name="Cortex: OTX Query&#10;(retries: 3, timeout: 5s)">
+      <documentation>Pattern: Retries + Timeout</documentation>
+    </task>
+
+    <!-- Parallel Gateway: Join -->
+    <parallelGateway id="gw_enrich_join" />
+
+    <!-- Task: Merge Results -->
+    <task id="merge" name="Merge &amp; Score&#10;(AbuseIPDB ≥50 OR OTX ≥3)" />
+
+    <!-- Gateway: Threat Decision -->
+    <exclusiveGateway id="gw_threat" name="Malicious?" />
+
+    <!-- User Task: Human Approval -->
+    <userTask id="human_approval" name="Human Approval&#10;(10-min timer)">
+      <documentation>Pattern: Human Approval — SOC analyst must approve IP block within 10 minutes.</documentation>
+    </userTask>
+
+    <!-- Boundary Timer -->
+    <boundaryEvent id="approval_timer" attachedToRef="human_approval" cancelActivity="true">
+      <timerEventDefinition>
+        <timeDuration>PT10M</timeDuration>
+      </timerEventDefinition>
+    </boundaryEvent>
+
+    <!-- Parallel: Block + Case -->
+    <parallelGateway id="gw_action_fork" />
+
+    <!-- Task: Firewall Drop -->
+    <task id="block_ip" name="Wazuh API:&#10;firewall-drop" />
+
+    <!-- Task: Create TheHive Case -->
+    <task id="create_case" name="TheHive:&#10;Create Case" />
+
+    <parallelGateway id="gw_action_join" />
+
+    <!-- End Events -->
+    <endEvent id="end_success" name="Incident&#10;Contained" />
+    <endEvent id="end_benign" name="Benign&#10;(logged)" />
+
+    <!-- DLQ End Events -->
+    <endEvent id="dlq_duplicate" name="DLQ:&#10;Duplicate">
+      <documentation>Pattern: Dead Letter Queue — alert already processed</documentation>
+    </endEvent>
+    <endEvent id="dlq_enrich" name="DLQ:&#10;Enrich Fail">
+      <documentation>Pattern: DLQ — enrichment failed after all retries</documentation>
+    </endEvent>
+    <endEvent id="dlq_timeout" name="DLQ:&#10;Approval Timeout">
+      <documentation>Pattern: DLQ — no human response within 10 minutes</documentation>
+    </endEvent>
+
+    <!-- Log benign -->
+    <task id="log_benign" name="Log: score&#10;below threshold" />
+
+    <!-- Sequence Flows -->
+    <sequenceFlow id="f1" sourceRef="start" targetRef="extract_ip" />
+    <sequenceFlow id="f2" sourceRef="extract_ip" targetRef="idem_check" />
+    <sequenceFlow id="f3" sourceRef="idem_check" targetRef="gw_idem" />
+    <sequenceFlow id="f4" sourceRef="gw_idem" targetRef="gw_enrich_fork" name="New" />
+    <sequenceFlow id="f5" sourceRef="gw_idem" targetRef="dlq_duplicate" name="Duplicate" />
+    <sequenceFlow id="f6" sourceRef="gw_enrich_fork" targetRef="enrich_abuseipdb" />
+    <sequenceFlow id="f7" sourceRef="gw_enrich_fork" targetRef="enrich_otx" />
+    <sequenceFlow id="f8" sourceRef="enrich_abuseipdb" targetRef="gw_enrich_join" />
+    <sequenceFlow id="f9" sourceRef="enrich_otx" targetRef="gw_enrich_join" />
+    <sequenceFlow id="f10" sourceRef="gw_enrich_join" targetRef="merge" />
+    <sequenceFlow id="f11" sourceRef="merge" targetRef="gw_threat" />
+    <sequenceFlow id="f12" sourceRef="gw_threat" targetRef="human_approval" name="Yes" />
+    <sequenceFlow id="f13" sourceRef="gw_threat" targetRef="log_benign" name="No" />
+    <sequenceFlow id="f14" sourceRef="human_approval" targetRef="gw_action_fork" />
+    <sequenceFlow id="f15" sourceRef="gw_action_fork" targetRef="block_ip" />
+    <sequenceFlow id="f16" sourceRef="gw_action_fork" targetRef="create_case" />
+    <sequenceFlow id="f17" sourceRef="block_ip" targetRef="gw_action_join" />
+    <sequenceFlow id="f18" sourceRef="create_case" targetRef="gw_action_join" />
+    <sequenceFlow id="f19" sourceRef="gw_action_join" targetRef="end_success" />
+    <sequenceFlow id="f20" sourceRef="log_benign" targetRef="end_benign" />
+    <sequenceFlow id="f21" sourceRef="approval_timer" targetRef="dlq_timeout" />
+
+    <!-- Error boundary on enrichment for DLQ -->
+    <boundaryEvent id="enrich_error_a" attachedToRef="enrich_abuseipdb">
+      <errorEventDefinition />
+    </boundaryEvent>
+    <sequenceFlow id="f22" sourceRef="enrich_error_a" targetRef="dlq_enrich" />
+
+    <boundaryEvent id="enrich_error_b" attachedToRef="enrich_otx">
+      <errorEventDefinition />
+    </boundaryEvent>
+    <sequenceFlow id="f23" sourceRef="enrich_error_b" targetRef="dlq_enrich" />
+
+  </process>
+
+  <!-- Diagram layout (open in bpmn.io to visualize) -->
+  <bpmndi:BPMNDiagram id="BPMNDiagram_WFA">
+    <bpmndi:BPMNPlane id="BPMNPlane_WFA" bpmnElement="WF_A_SSH_BruteForce">
+      <bpmndi:BPMNShape id="shape_start" bpmnElement="start"><dc:Bounds x="100" y="200" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_extract" bpmnElement="extract_ip"><dc:Bounds x="200" y="180" width="120" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_idem" bpmnElement="idem_check"><dc:Bounds x="370" y="180" width="120" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_gw_idem" bpmnElement="gw_idem" isMarkerVisible="true"><dc:Bounds x="540" y="195" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_fork" bpmnElement="gw_enrich_fork"><dc:Bounds x="650" y="195" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_abuse" bpmnElement="enrich_abuseipdb"><dc:Bounds x="760" y="120" width="140" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_otx" bpmnElement="enrich_otx"><dc:Bounds x="760" y="260" width="140" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_join" bpmnElement="gw_enrich_join"><dc:Bounds x="960" y="195" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_merge" bpmnElement="merge"><dc:Bounds x="1060" y="180" width="120" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_gw_threat" bpmnElement="gw_threat" isMarkerVisible="true"><dc:Bounds x="1230" y="195" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_approval" bpmnElement="human_approval"><dc:Bounds x="1340" y="180" width="120" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_action_fork" bpmnElement="gw_action_fork"><dc:Bounds x="1520" y="195" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_block" bpmnElement="block_ip"><dc:Bounds x="1630" y="120" width="120" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_case" bpmnElement="create_case"><dc:Bounds x="1630" y="260" width="120" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_action_join" bpmnElement="gw_action_join"><dc:Bounds x="1810" y="195" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_end" bpmnElement="end_success"><dc:Bounds x="1920" y="202" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_benign" bpmnElement="log_benign"><dc:Bounds x="1230" y="350" width="120" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_end_benign" bpmnElement="end_benign"><dc:Bounds x="1400" y="372" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_dlq_dup" bpmnElement="dlq_duplicate"><dc:Bounds x="547" y="350" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_dlq_enrich" bpmnElement="dlq_enrich"><dc:Bounds x="967" y="380" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="shape_dlq_timeout" bpmnElement="dlq_timeout"><dc:Bounds x="1382" y="350" width="36" height="36" /></bpmndi:BPMNShape>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</definitions>

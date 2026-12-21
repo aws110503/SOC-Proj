@@ -1,0 +1,292 @@
+{
+  "name": "WF-A: SSH Brute Force — IP Enrichment & Block",
+  "description": "Scenario 1 (T1110.001): Receives Wazuh SSH brute force alerts, checks idempotency via Redis, enriches the source IP through Cortex (AbuseIPDB + OTX), requests human approval, then blocks the IP via Wazuh active-response and creates a TheHive case. Patterns: retries, timeout, idempotency, human approval, DLQ.",
+  "workflow_variables": [
+    { "name": "THEHIVE_URL",   "value": "http://thehive:9000" },
+    { "name": "THEHIVE_API_KEY", "value": "$THEHIVE_API_KEY" },
+    { "name": "CORTEX_URL",    "value": "http://cortex:9001" },
+    { "name": "CORTEX_API_KEY", "value": "$CORTEX_API_KEY" },
+    { "name": "WAZUH_API_URL", "value": "https://wazuh-manager:55000" },
+    { "name": "WAZUH_API_USER", "value": "wazuh-wui" },
+    { "name": "WAZUH_API_PASS", "value": "$WAZUH_API_PASSWORD" },
+    { "name": "REDIS_URL",     "value": "http://redis:6379" },
+    { "name": "APPROVAL_TIMEOUT_SEC", "value": "600" }
+  ],
+  "triggers": [
+    {
+      "id": "trigger_webhook",
+      "name": "1. Webhook — Receive Wazuh Alert",
+      "trigger_type": "WEBHOOK",
+      "description": "Wazuh custom-thehive.py forwards level>=10 alerts here as JSON.",
+      "parameters": {
+        "path": "/wf-a-ssh-bruteforce",
+        "method": "POST",
+        "auth": "header",
+        "auth_header": "X-Shuffle-Auth"
+      }
+    }
+  ],
+  "actions": [
+    {
+      "id": "action_extract_ip",
+      "name": "2. Extract Source IP",
+      "app_name": "Shuffle Tools",
+      "app_action": "parse_json",
+      "description": "Extract source IP, agent name, rule ID from the Wazuh alert JSON.",
+      "parameters": {
+        "input_json": "$trigger_webhook.body",
+        "jq_filter": "{ src_ip: .data.srcip, agent: .agent.name, rule_id: .rule.id, rule_desc: .rule.description, level: .rule.level, mitre: .rule.mitre.id, timestamp: .timestamp }"
+      },
+      "position": { "x": 400, "y": 200 }
+    },
+    {
+      "id": "action_idempotency_check",
+      "name": "3. Idempotency Check (SHA-256 + Redis SET NX)",
+      "app_name": "HTTP",
+      "app_action": "curl",
+      "description": "Compute SHA-256 of (src_ip + rule_id + date) and SET NX in Redis. If the key already exists, the alert was already processed — skip to DLQ/discard.",
+      "parameters": {
+        "url": "$REDIS_URL",
+        "method": "POST",
+        "body": "SET soar:idem:$sha256_hash EX 86400 NX",
+        "note": "In practice, use Webdis HTTP API: POST http://redis:7379/SET/soar:idem:{hash}/EX/86400/NX"
+      },
+      "pattern": "idempotency",
+      "position": { "x": 600, "y": 200 }
+    },
+    {
+      "id": "action_branch_idem",
+      "name": "3b. Branch — Already Processed?",
+      "app_name": "Shuffle Tools",
+      "app_action": "condition",
+      "description": "If Redis returned null (key existed), this is a duplicate. Route to discard.",
+      "parameters": {
+        "condition": "$action_idempotency_check.result != null"
+      },
+      "on_false": "action_dlq_duplicate",
+      "position": { "x": 800, "y": 200 }
+    },
+    {
+      "id": "action_enrich_abuseipdb",
+      "name": "4a. Cortex — AbuseIPDB Analyzer",
+      "app_name": "HTTP",
+      "app_action": "curl",
+      "description": "Submit the source IP to Cortex for AbuseIPDB analysis. Retries: 3 attempts, 1s/2s/4s backoff. Timeout: 5s per attempt, 15s deadline.",
+      "parameters": {
+        "url": "$CORTEX_URL/api/analyzer/AbuseIPDB_1_0/run",
+        "method": "POST",
+        "headers": {
+          "Authorization": "Bearer $CORTEX_API_KEY",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "data": "$action_extract_ip.result.src_ip",
+          "dataType": "ip",
+          "tlp": 2,
+          "pap": 2
+        }
+      },
+      "retry": {
+        "max_attempts": 3,
+        "delay_seconds": [1, 2, 4],
+        "on_failure": "action_dlq_enrich_fail"
+      },
+      "timeout_seconds": 5,
+      "deadline_seconds": 15,
+      "pattern": "retries, timeout",
+      "position": { "x": 1000, "y": 100 }
+    },
+    {
+      "id": "action_enrich_otx",
+      "name": "4b. Cortex — OTX Analyzer",
+      "app_name": "HTTP",
+      "app_action": "curl",
+      "description": "Submit the source IP to Cortex for OTX pulse lookup. Runs in parallel with AbuseIPDB. Retries: 3 attempts. Timeout: 5s.",
+      "parameters": {
+        "url": "$CORTEX_URL/api/analyzer/OTXQuery_1_0/run",
+        "method": "POST",
+        "headers": {
+          "Authorization": "Bearer $CORTEX_API_KEY",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "data": "$action_extract_ip.result.src_ip",
+          "dataType": "ip",
+          "tlp": 2,
+          "pap": 2
+        }
+      },
+      "retry": {
+        "max_attempts": 3,
+        "delay_seconds": [1, 2, 4],
+        "on_failure": "action_dlq_enrich_fail"
+      },
+      "timeout_seconds": 5,
+      "deadline_seconds": 15,
+      "pattern": "retries, timeout",
+      "position": { "x": 1000, "y": 300 }
+    },
+    {
+      "id": "action_merge_results",
+      "name": "5. Merge Enrichment Results",
+      "app_name": "Shuffle Tools",
+      "app_action": "parse_json",
+      "description": "Combine AbuseIPDB confidence score + OTX pulse count into a unified threat assessment.",
+      "parameters": {
+        "input": {
+          "abuseipdb_score": "$action_enrich_abuseipdb.result.report.abuseConfidenceScore",
+          "otx_pulse_count": "$action_enrich_otx.result.report.pulse_count",
+          "is_malicious": "($abuseipdb_score >= 50) OR ($otx_pulse_count >= 3)"
+        }
+      },
+      "position": { "x": 1200, "y": 200 }
+    },
+    {
+      "id": "action_branch_score",
+      "name": "6. Branch — Threat Score Decision",
+      "app_name": "Shuffle Tools",
+      "app_action": "condition",
+      "description": "If AbuseIPDB score >= 50 OR OTX pulses >= 3, escalate. Otherwise, log and close.",
+      "parameters": {
+        "condition": "$action_merge_results.result.is_malicious == true"
+      },
+      "on_false": "action_log_benign",
+      "position": { "x": 1400, "y": 200 }
+    },
+    {
+      "id": "action_human_approval",
+      "name": "7. Human Approval (10-min timer)",
+      "app_name": "User Input",
+      "app_action": "approval",
+      "description": "Send approval request to SOC analyst. If no response within 10 minutes, auto-escalate to DLQ for manual review.",
+      "parameters": {
+        "message": "SSH brute force from $action_extract_ip.result.src_ip\nAbuseIPDB: $action_merge_results.result.abuseipdb_score/100\nOTX Pulses: $action_merge_results.result.otx_pulse_count\n\nApprove IP block?",
+        "timeout_seconds": 600
+      },
+      "on_timeout": "action_dlq_approval_timeout",
+      "pattern": "human approval",
+      "position": { "x": 1600, "y": 200 }
+    },
+    {
+      "id": "action_block_ip",
+      "name": "8a. Wazuh — Firewall Drop",
+      "app_name": "HTTP",
+      "app_action": "curl",
+      "description": "Call Wazuh API to trigger active-response firewall-drop on the attacking IP.",
+      "parameters": {
+        "url": "$WAZUH_API_URL/active-response",
+        "method": "PUT",
+        "headers": {
+          "Authorization": "Bearer $wazuh_jwt_token",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "command": "firewall-drop0",
+          "arguments": ["$action_extract_ip.result.src_ip"],
+          "alert": {
+            "data": { "srcip": "$action_extract_ip.result.src_ip" }
+          }
+        }
+      },
+      "timeout_seconds": 5,
+      "position": { "x": 1800, "y": 100 }
+    },
+    {
+      "id": "action_create_case",
+      "name": "8b. TheHive — Create Case",
+      "app_name": "HTTP",
+      "app_action": "curl",
+      "description": "Create a TheHive case with all enrichment data, MITRE mapping, and observables.",
+      "parameters": {
+        "url": "$THEHIVE_URL/api/v1/case",
+        "method": "POST",
+        "headers": {
+          "Authorization": "Bearer $THEHIVE_API_KEY",
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "title": "[WF-A] SSH Brute Force from $action_extract_ip.result.src_ip",
+          "description": "Automated case from Workflow A.\n\n**Source IP:** $action_extract_ip.result.src_ip\n**Agent:** $action_extract_ip.result.agent\n**AbuseIPDB Score:** $action_merge_results.result.abuseipdb_score\n**OTX Pulses:** $action_merge_results.result.otx_pulse_count\n**Action taken:** IP blocked via firewall-drop\n**MITRE ATT&CK:** T1110.001 Brute Force: Password Guessing",
+          "severity": 2,
+          "tlp": 2,
+          "pap": 2,
+          "tags": ["wazuh", "ssh-bruteforce", "mitre:T1110.001", "workflow-a", "automated"]
+        }
+      },
+      "position": { "x": 1800, "y": 300 }
+    },
+    {
+      "id": "action_log_benign",
+      "name": "6b. Log Benign — Low Score",
+      "app_name": "Shuffle Tools",
+      "app_action": "log",
+      "description": "IP scored below threshold. Log and discard.",
+      "parameters": {
+        "message": "IP $action_extract_ip.result.src_ip scored below blocking threshold. AbuseIPDB=$action_merge_results.result.abuseipdb_score, OTX=$action_merge_results.result.otx_pulse_count."
+      },
+      "position": { "x": 1400, "y": 400 }
+    },
+    {
+      "id": "action_dlq_duplicate",
+      "name": "DLQ — Duplicate Alert",
+      "app_name": "Shuffle Tools",
+      "app_action": "log",
+      "description": "Dead Letter Queue: alert already processed (idempotency hit).",
+      "parameters": {
+        "message": "DUPLICATE: Alert for $action_extract_ip.result.src_ip already processed. Skipping.",
+        "dlq": true
+      },
+      "pattern": "DLQ",
+      "position": { "x": 800, "y": 400 }
+    },
+    {
+      "id": "action_dlq_enrich_fail",
+      "name": "DLQ — Enrichment Failure",
+      "app_name": "Shuffle Tools",
+      "app_action": "log",
+      "description": "Dead Letter Queue: Cortex enrichment failed after all retries.",
+      "parameters": {
+        "message": "ENRICHMENT FAILED: Could not enrich $action_extract_ip.result.src_ip after 3 retries.",
+        "dlq": true
+      },
+      "pattern": "DLQ",
+      "position": { "x": 1200, "y": 400 }
+    },
+    {
+      "id": "action_dlq_approval_timeout",
+      "name": "DLQ — Approval Timeout",
+      "app_name": "Shuffle Tools",
+      "app_action": "log",
+      "description": "Dead Letter Queue: human approval timed out after 10 minutes.",
+      "parameters": {
+        "message": "APPROVAL TIMEOUT: No response within 10 min for blocking $action_extract_ip.result.src_ip. Escalating to DLQ.",
+        "dlq": true
+      },
+      "pattern": "DLQ",
+      "position": { "x": 1600, "y": 400 }
+    }
+  ],
+  "branches": [
+    { "source_id": "trigger_webhook",         "destination_id": "action_extract_ip" },
+    { "source_id": "action_extract_ip",        "destination_id": "action_idempotency_check" },
+    { "source_id": "action_idempotency_check", "destination_id": "action_branch_idem" },
+    { "source_id": "action_branch_idem",       "destination_id": "action_enrich_abuseipdb", "condition": "true" },
+    { "source_id": "action_branch_idem",       "destination_id": "action_enrich_otx",       "condition": "true" },
+    { "source_id": "action_branch_idem",       "destination_id": "action_dlq_duplicate",    "condition": "false" },
+    { "source_id": "action_enrich_abuseipdb",  "destination_id": "action_merge_results" },
+    { "source_id": "action_enrich_otx",        "destination_id": "action_merge_results" },
+    { "source_id": "action_merge_results",     "destination_id": "action_branch_score" },
+    { "source_id": "action_branch_score",      "destination_id": "action_human_approval",    "condition": "true" },
+    { "source_id": "action_branch_score",      "destination_id": "action_log_benign",        "condition": "false" },
+    { "source_id": "action_human_approval",    "destination_id": "action_block_ip",           "condition": "approved" },
+    { "source_id": "action_human_approval",    "destination_id": "action_create_case",        "condition": "approved" },
+    { "source_id": "action_human_approval",    "destination_id": "action_dlq_approval_timeout","condition": "timeout" }
+  ],
+  "patterns_summary": {
+    "retries": "Cortex API calls (AbuseIPDB, OTX) — 3 attempts, exponential backoff 1s/2s/4s",
+    "timeout": "5s per enrichment call, 15s deadline per analyzer",
+    "idempotency": "SHA-256(src_ip + rule_id + date) stored in Redis with SET NX, 24h TTL",
+    "human_approval": "SOC analyst approval before IP block, 10-minute timeout",
+    "dead_letter_queue": "Three DLQ paths: duplicate alerts, enrichment failures, approval timeouts"
+  }
+}
