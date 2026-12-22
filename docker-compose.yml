@@ -390,8 +390,6 @@ services:
         condition: service_started
 
   # tracecat-worker removed: worker is embedded in the API process
-      tracecat-temporal:
-        condition: service_started
 
   tracecat-ui:
     image: ghcr.io/tracecathq/tracecat-ui:latest
