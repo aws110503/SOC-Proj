@@ -2,8 +2,8 @@
 *.log
 configs/wazuh/wazuh_indexer_ssl_certs/*.pem
 data/
-traces/*.png
-traces/*.jpg
+# traces/*.png  — screenshots are deliverables, keep them tracked
+# traces/*.jpg
 __pycache__/
 .DS_Store
 Thumbs.db
