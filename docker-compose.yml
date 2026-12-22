@@ -1,5 +1,3 @@
-version: "3.8"
-
 # ============================================================
 # SOAR Mini-Project — Unified SOC Stack
 # ============================================================
@@ -31,7 +29,6 @@ volumes:
   wazuh_indexer_data:
   elasticsearch_data:
   cassandra_data:
-  minio_data:
   thehive_data:
   cortex_data:
   n8n_data:
@@ -60,7 +57,7 @@ services:
       - "514:514/udp"     # Syslog collector
       - "55000:55000"     # Wazuh REST API
     environment:
-      INDEXER_URL: https://wazuh-indexer:9200
+      INDEXER_URL: http://wazuh-indexer:9200
       INDEXER_USERNAME: admin
       INDEXER_PASSWORD: ${WAZUH_INDEXER_PASSWORD}
       FILEBEAT_SSL_VERIFICATION_MODE: none
@@ -89,16 +86,18 @@ services:
     ports:
       - "9200:9200"       # OpenSearch API
     environment:
-      OPENSEARCH_JAVA_OPTS: "-Xms1g -Xmx1g"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
       bootstrap.memory_lock: "true"
       discovery.type: single-node
-      plugins.security.disabled: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      DISABLE_SECURITY_PLUGIN: "true"
     volumes:
       - wazuh_indexer_data:/var/lib/wazuh-indexer
+      - ./configs/wazuh/wazuh_indexer/opensearch.yml:/usr/share/wazuh-indexer/opensearch.yml
     networks:
       - soar-net
     healthcheck:
-      test: ["CMD-SHELL", "curl -s http://localhost:9200 | grep -q 'wazuh-indexer'"]
+      test: ["CMD-SHELL", "curl -s http://localhost:9200 | grep -q 'opensearch'"]
       interval: 15s
       timeout: 10s
       retries: 10
@@ -140,7 +139,7 @@ services:
     environment:
       discovery.type: single-node
       xpack.security.enabled: "false"
-      ES_JAVA_OPTS: "-Xms1g -Xmx1g"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
       cluster.name: soar-es
     volumes:
       - elasticsearch_data:/usr/share/elasticsearch/data
@@ -160,8 +159,8 @@ services:
       - "9042:9042"
     environment:
       CASSANDRA_CLUSTER_NAME: "soar-thehive"
-      MAX_HEAP_SIZE: "1G"
-      HEAP_NEWSIZE: "256M"
+      MAX_HEAP_SIZE: "512M"
+      HEAP_NEWSIZE: "128M"
     volumes:
       - cassandra_data:/var/lib/cassandra
     networks:
@@ -172,26 +171,7 @@ services:
       timeout: 10s
       retries: 10
 
-  minio:
-    image: quay.io/minio/minio
-    hostname: minio
-    restart: unless-stopped
-    ports:
-      - "9002:9000"       # MinIO API (9000 remapped to avoid conflicts)
-      - "9003:9001"       # MinIO Console
-    environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
-    command: server /data --console-address ":9001"
-    volumes:
-      - minio_data:/data
-    networks:
-      - soar-net
-    healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:9000/minio/health/live"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
+  # MinIO removed — TheHive uses local file storage instead (saves RAM)
 
   # ===========================================================
   # Incident Management — TheHive 5 (TP4)
@@ -201,11 +181,16 @@ services:
     image: strangebee/thehive:5.2
     hostname: thehive
     restart: unless-stopped
+    user: root
     ports:
       - "9000:9000"       # TheHive Web UI
     environment:
       TH_SECRET: ${THEHIVE_SECRET}
       TH_NO_CONFIG: "1"
+    entrypoint:
+      - bash
+      - -c
+      - "mkdir -p /opt/thp/thehive/data/files && chown -R 1000:1000 /opt/thp/thehive/data && exec /opt/thehive/entrypoint"
     volumes:
       - thehive_data:/opt/thp/thehive/data
       - ./configs/thehive/application.conf:/etc/thehive/application.conf
@@ -215,8 +200,6 @@ services:
       elasticsearch:
         condition: service_healthy
       cassandra:
-        condition: service_healthy
-      minio:
         condition: service_healthy
       cortex:
         condition: service_started
@@ -331,8 +314,9 @@ services:
     restart: unless-stopped
     environment:
       discovery.type: single-node
-      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
-      plugins.security.disabled: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms256m -Xmx256m"
+      OPENSEARCH_INITIAL_ADMIN_PASSWORD: "Shuffle@dmin1!"
+      DISABLE_SECURITY_PLUGIN: "true"
     volumes:
       - shuffle_opensearch_data:/usr/share/opensearch/data
     networks:
@@ -370,12 +354,11 @@ services:
     hostname: tracecat-temporal
     restart: unless-stopped
     environment:
-      DB: postgresql
+      DB: postgres12
       DB_PORT: 5432
       POSTGRES_USER: tracecat
       POSTGRES_PWD: ${TRACECAT_DB_PASSWORD}
       POSTGRES_SEEDS: tracecat-db
-      DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/development-sql.yaml
     networks:
       - soar-net
     depends_on:
@@ -396,7 +379,8 @@ services:
       TRACECAT__PUBLIC_APP_URL: http://localhost:3000
       TEMPORAL__CLUSTER_URL: tracecat-temporal:7233
       OLLAMA__API_URL: http://ollama:11434
-    command: ["api"]
+      HOST: "0.0.0.0"
+      PORT: "8000"
     networks:
       - soar-net
     depends_on:
@@ -405,22 +389,7 @@ services:
       tracecat-temporal:
         condition: service_started
 
-  tracecat-worker:
-    image: ghcr.io/tracecathq/tracecat:latest
-    hostname: tracecat-worker
-    restart: unless-stopped
-    environment:
-      TRACECAT__DB_URI: postgresql+psycopg://tracecat:${TRACECAT_DB_PASSWORD}@tracecat-db:5432/tracecat
-      TRACECAT__SERVICE_KEY: ${TRACECAT_SERVICE_KEY}
-      TRACECAT__SIGNING_SECRET: ${TRACECAT_SIGNING_SECRET}
-      TEMPORAL__CLUSTER_URL: tracecat-temporal:7233
-      OLLAMA__API_URL: http://ollama:11434
-    command: ["worker"]
-    networks:
-      - soar-net
-    depends_on:
-      tracecat-db:
-        condition: service_healthy
+  # tracecat-worker removed: worker is embedded in the API process
       tracecat-temporal:
         condition: service_started
 
