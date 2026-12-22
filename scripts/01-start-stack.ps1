@@ -4,7 +4,7 @@
 # Run from the project root: .\scripts\01-start-stack.ps1
 
 Write-Host "=== Starting backend services ===" -ForegroundColor Cyan
-docker compose up -d elasticsearch cassandra minio redis
+docker compose up -d elasticsearch cassandra s3mock redis
 Write-Host "Waiting 60s for backends to initialize..." -ForegroundColor Yellow
 Start-Sleep -Seconds 60
 
@@ -27,13 +27,13 @@ docker compose up -d tracecat-db
 Start-Sleep -Seconds 10
 docker compose up -d tracecat-temporal ollama
 Start-Sleep -Seconds 15
-docker compose up -d tracecat-api tracecat-worker tracecat-ui
+docker compose up -d tracecat-api tracecat-ui
 
 Write-Host "`n=== Starting supporting services ===" -ForegroundColor Cyan
 docker compose up -d mailpit
 
 Write-Host "`n=== Pulling Ollama model ===" -ForegroundColor Cyan
-docker compose exec ollama ollama pull qwen2.5:7b
+docker compose exec ollama ollama pull qwen2.5:1.5b
 
 Write-Host "`n=== Stack startup complete ===" -ForegroundColor Green
 Write-Host "Service URLs:"

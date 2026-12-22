@@ -51,7 +51,7 @@ Security Orchestration, Automation and Response platform integrating EDR, SIEM, 
 | Redis               | 6379   | Idempotency / caching               |
 | Mailpit UI          | 8025   | Email testing interface              |
 | Mailpit SMTP        | 1025   | SMTP server for Mailer responder     |
-| MinIO Console       | 9003   | S3 storage console                   |
+| S3 Mock             | 9090   | S3-compatible storage (Tracecat)     |
 
 ## Attack Scenarios
 
@@ -86,14 +86,14 @@ cp .env.example .env
 # Edit .env — set your OTX and AbuseIPDB API keys
 
 # 2. Start backend services first
-docker compose up -d elasticsearch cassandra minio redis
+docker compose up -d elasticsearch cassandra s3mock redis
 # Wait ~60 seconds for initialization
 
 # 3. Start the full stack
 docker compose up -d
 
 # 4. Pull the AI model
-docker compose exec ollama ollama pull qwen2.5:7b
+docker compose exec ollama ollama pull qwen2.5:1.5b
 
 # 5. Post-setup
 # - Create Cortex API key → paste into TheHive application.conf
@@ -115,8 +115,9 @@ docker compose exec ollama ollama pull qwen2.5:7b
 
 ```
 soar-project/
-├── docker-compose.yml          # Unified stack (22 services)
-├── .env                        # Environment variables & API keys
+├── docker-compose.yml          # Unified stack (19 services)
+├── .env.example                # Environment template (copy to .env)
+├── .env                        # Environment variables & API keys (not tracked)
 ├── configs/
 │   ├── wazuh/
 │   │   └── wazuh_manager/
@@ -138,8 +139,7 @@ soar-project/
 │   ├── scenario-2-malware-c2/
 │   └── scenario-3-priv-escalation/
 ├── docs/
-│   ├── architecture.md                 # Detailed architecture
-│   └── bpmn/                           # BPMN 2.0 diagrams
+│   └── bpmn/                           # BPMN 2.0 diagrams (open in bpmn.io)
 └── traces/                             # Execution screenshots/logs
 ```
 

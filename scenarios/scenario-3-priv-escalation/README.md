@@ -36,7 +36,7 @@ Attacker creates rogue account ──▶ Endpoint (Wazuh Agent)
 ### Prerequisites
 - Stack running
 - Wazuh agent on endpoint with FIM monitoring /etc/passwd, /etc/shadow, /etc/sudoers
-- Ollama model pulled (`docker compose exec ollama ollama pull qwen2.5:7b`)
+- Ollama model pulled (`docker compose exec ollama ollama pull qwen2.5:1.5b`)
 - Tracecat Workflow C configured and activated
 
 ### Step 1 — Create a rogue account
