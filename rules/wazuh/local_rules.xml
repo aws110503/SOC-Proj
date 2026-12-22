@@ -7,11 +7,9 @@
        This custom rule adds a higher-severity alert after
        10 failed attempts in 120 seconds.
        ======================================================= -->
-  <rule id="100100" level="12">
+  <rule id="100100" level="12" frequency="10" timeframe="120">
     <if_matched_sid>5763</if_matched_sid>
     <same_source_ip/>
-    <frequency>10</frequency>
-    <timeframe>120</timeframe>
     <description>SOAR: Aggressive SSH brute force detected — $(srcip) exceeded 10 failures in 2 minutes [MITRE ATT&CK T1110.001]</description>
     <mitre>
       <id>T1110.001</id>

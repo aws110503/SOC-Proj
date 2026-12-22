@@ -109,6 +109,8 @@ services:
     restart: unless-stopped
     ports:
       - "5601:5601"       # Wazuh Dashboard UI
+    volumes:
+      - ./configs/wazuh/wazuh_dashboard/opensearch_dashboards.yml:/usr/share/wazuh-dashboard/config/opensearch_dashboards.yml:ro
     environment:
       INDEXER_USERNAME: admin
       INDEXER_PASSWORD: ${WAZUH_INDEXER_PASSWORD}
