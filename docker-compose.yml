@@ -379,6 +379,7 @@ services:
       TRACECAT__PUBLIC_APP_URL: http://localhost:3000
       TEMPORAL__CLUSTER_URL: tracecat-temporal:7233
       OLLAMA__API_URL: http://ollama:11434
+      USER_AUTH_SECRET: super-secret-user-auth-key
       HOST: "0.0.0.0"
       PORT: "8000"
     networks:
