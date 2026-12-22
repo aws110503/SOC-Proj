@@ -138,6 +138,12 @@ soar-project/
 │   ├── scenario-1-ssh-bruteforce/      # Attack reproduction steps
 │   ├── scenario-2-malware-c2/
 │   └── scenario-3-priv-escalation/
+├── scripts/
+│   ├── 01-start-stack.ps1              # Ordered stack startup
+│   ├── 02-configure-cortex.ps1         # Cortex org + user setup
+│   ├── 03-configure-thehive.ps1        # TheHive initial setup guide
+│   ├── 04-healthcheck.ps1              # Verify all services are healthy
+│   └── 05-run-scenarios.ps1            # Attack scenario runner + guide
 ├── docs/
 │   └── bpmn/                           # BPMN 2.0 diagrams (open in bpmn.io)
 └── traces/                             # Execution screenshots/logs

@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+             xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+             xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+             xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+             id="Definitions_WFC"
+             targetNamespace="http://soar-project/bpmn/wf-c">
+
+  <process id="WF_C_AI_Triage" name="WF-C: Privilege Escalation — AI Triage &amp; Containment" isExecutable="false">
+
+    <!-- Start Event: Wazuh Webhook -->
+    <startEvent id="start" name="Wazuh Alert&#10;(rules 100300/100301)">
+      <messageEventDefinition />
+    </startEvent>
+
+    <!-- Task: Parse Alert -->
+    <task id="parse_alert" name="Parse Wazuh Alert&#10;(user, file, MITRE)" />
+
+    <!-- Task: AI Triage -->
+    <task id="ai_triage" name="AI Triage&#10;(Ollama / Qwen 2.5)">
+      <documentation>Pattern: AI Analysis — local LLM produces structured JSON verdict with technique, confidence, recommended action.</documentation>
+    </task>
+
+    <!-- Task: Parse AI Response -->
+    <task id="parse_ai" name="Parse AI Verdict&#10;(structured JSON)" />
+
+    <!-- Gateway: Verdict Decision -->
+    <exclusiveGateway id="gw_verdict" name="AI Verdict?" />
+
+    <!-- User Task: Human Approval -->
+    <userTask id="human_approval" name="Human Approval&#10;(SOC Analyst)">
+      <documentation>Pattern: Human-in-the-loop — analyst reviews AI recommendation before containment executes. 10-minute timeout.</documentation>
+    </userTask>
+
+    <!-- Boundary Timer on approval -->
+    <boundaryEvent id="approval_timer" attachedToRef="human_approval" cancelActivity="true">
+      <timerEventDefinition>
+        <timeDuration>PT10M</timeDuration>
+      </timerEventDefinition>
+    </boundaryEvent>
+
+    <!-- Gateway: Approval result -->
+    <exclusiveGateway id="gw_approval" name="Approved?" />
+
+    <!-- Task: Execute Containment -->
+    <task id="containment" name="Wazuh API:&#10;Disable Account" />
+
+    <!-- Task: Create TheHive Case -->
+    <task id="create_case" name="TheHive:&#10;Create Case&#10;(with AI analysis)" />
+
+    <!-- Log tasks -->
+    <task id="log_benign" name="Log: AI verdict&#10;benign (no action)" />
+    <task id="log_rejected" name="Log: Analyst&#10;rejected AI rec." />
+
+    <!-- End Events -->
+    <endEvent id="end_contained" name="Account&#10;Disabled" />
+    <endEvent id="end_benign" name="Benign&#10;(logged)" />
+    <endEvent id="end_rejected" name="Rejected&#10;(logged)" />
+    <endEvent id="end_timeout" name="Approval&#10;Timeout" />
+
+    <!-- Sequence Flows -->
+    <sequenceFlow id="f1" sourceRef="start" targetRef="parse_alert" />
+    <sequenceFlow id="f2" sourceRef="parse_alert" targetRef="ai_triage" />
+    <sequenceFlow id="f3" sourceRef="ai_triage" targetRef="parse_ai" />
+    <sequenceFlow id="f4" sourceRef="parse_ai" targetRef="gw_verdict" />
+    <sequenceFlow id="f5" sourceRef="gw_verdict" targetRef="human_approval" name="Malicious /&#10;Suspicious" />
+    <sequenceFlow id="f6" sourceRef="gw_verdict" targetRef="log_benign" name="Benign" />
+    <sequenceFlow id="f7" sourceRef="human_approval" targetRef="gw_approval" />
+    <sequenceFlow id="f8" sourceRef="gw_approval" targetRef="containment" name="Approved" />
+    <sequenceFlow id="f9" sourceRef="gw_approval" targetRef="log_rejected" name="Rejected" />
+    <sequenceFlow id="f10" sourceRef="containment" targetRef="create_case" />
+    <sequenceFlow id="f11" sourceRef="create_case" targetRef="end_contained" />
+    <sequenceFlow id="f12" sourceRef="log_benign" targetRef="end_benign" />
+    <sequenceFlow id="f13" sourceRef="log_rejected" targetRef="end_rejected" />
+    <sequenceFlow id="f14" sourceRef="approval_timer" targetRef="end_timeout" />
+
+  </process>
+
+  <bpmndi:BPMNDiagram id="BPMNDiagram_WFC">
+    <bpmndi:BPMNPlane id="BPMNPlane_WFC" bpmnElement="WF_C_AI_Triage">
+      <bpmndi:BPMNShape id="s_start" bpmnElement="start"><dc:Bounds x="100" y="200" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s_parse" bpmnElement="parse_alert"><dc:Bounds x="200" y="180" width="120" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s_ai" bpmnElement="ai_triage"><dc:Bounds x="380" y="180" width="140" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s_parse_ai" bpmnElement="parse_ai"><dc:Bounds x="580" y="180" width="120" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s_gw_verdict" bpmnElement="gw_verdict" isMarkerVisible="true"><dc:Bounds x="760" y="195" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s_approval" bpmnElement="human_approval"><dc:Bounds x="880" y="180" width="120" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s_gw_approval" bpmnElement="gw_approval" isMarkerVisible="true"><dc:Bounds x="1060" y="195" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s_contain" bpmnElement="containment"><dc:Bounds x="1170" y="120" width="120" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s_case" bpmnElement="create_case"><dc:Bounds x="1350" y="120" width="120" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s_benign" bpmnElement="log_benign"><dc:Bounds x="880" y="340" width="120" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s_rejected" bpmnElement="log_rejected"><dc:Bounds x="1170" y="280" width="120" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s_end_contained" bpmnElement="end_contained"><dc:Bounds x="1530" y="142" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s_end_benign" bpmnElement="end_benign"><dc:Bounds x="1060" y="362" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s_end_rejected" bpmnElement="end_rejected"><dc:Bounds x="1350" y="302" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="s_end_timeout" bpmnElement="end_timeout"><dc:Bounds x="922" y="340" width="36" height="36" /></bpmndi:BPMNShape>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</definitions>
