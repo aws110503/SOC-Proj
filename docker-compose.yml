@@ -299,7 +299,7 @@ services:
     environment:
       SHUFFLE_APP_SDK_TIMEOUT: 300
       SHUFFLE_ORBORUS_EXECUTION_CONCURRENCY: 5
-      BASE_URL: http://shuffle-backend:5001
+      BASE_URL: http://172.17.0.7:5001
       DOCKER_API_VERSION: "1.40"
       ENVIRONMENT_NAME: Shuffle
       ORG_ID: Shuffle
