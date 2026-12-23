@@ -1,0 +1,35 @@
+========================================
+AI Triage Test — Normal Alert (Scenario 3)
+Model: qwen2.5:1.5b via Ollama
+Date: 2026-12-23T08:24
+========================================
+
+Input Alert:
+{
+  "timestamp": "2026-12-23T08:23:17",
+  "rule": {"level": 12, "description": "SOAR: New user account created - possible privilege escalation", "id": "100300", "mitre": {"id": ["T1136.001"]}},
+  "agent": {"name": "victim-endpoint"},
+  "data": {"dstuser": "backdooruser"},
+  "full_log": "Dec 23 08:23:17 victim-endpoint useradd[1218]: new user: name=backdooruser, UID=1000"
+}
+
+AI Response:
+1) Severity Assessment: This is a High severity alert. The alert indicates a potential
+   privilege escalation through a new user account creation, which poses a significant
+   security risk.
+
+2) True/False Positive: This alert is likely a False Positive. The detection process
+   seems to be based on a specific sequence and pattern of behavior that is unusual
+   but not conclusively proven.
+
+3) Recommended Response Actions:
+   - Re-run the security assessment or review the log for additional context.
+   - Monitor the account creation and user privileges closely.
+   - Consider implementing stricter user account creation policies and monitoring mechanisms.
+   - Conduct a thorough review of the system's security configurations and access control measures.
+
+Duration: 27.4s
+
+ANALYSIS: The AI correctly identified the alert as High severity and recommended
+appropriate response actions. While it hedged on true/false positive classification,
+the overall assessment was reasonable for a SOC triage scenario.

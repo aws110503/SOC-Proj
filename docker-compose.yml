@@ -467,6 +467,42 @@ services:
       timeout: 3s
       retries: 5
 
+  # ===========================================================
+  # Test Endpoint — Wazuh Agent (attack target for 3 scenarios)
+  # ===========================================================
+
+  wazuh-agent:
+    image: ubuntu:22.04
+    hostname: victim-endpoint
+    restart: unless-stopped
+    privileged: true
+    environment:
+      WAZUH_MANAGER: wazuh-manager
+    entrypoint:
+      - bash
+      - -c
+      - |
+        apt-get update -qq && apt-get install -y -qq curl gnupg2 openssh-server sudo iproute2 iptables rsyslog sshpass > /dev/null 2>&1
+        curl -s https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --no-default-keyring --keyring gnupg-ring:/usr/share/keyrings/wazuh.gpg --import > /dev/null 2>&1
+        chmod 644 /usr/share/keyrings/wazuh.gpg
+        echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main" > /etc/apt/sources.list.d/wazuh.list
+        apt-get update -qq && WAZUH_MANAGER=wazuh-manager apt-get install -y -qq wazuh-agent=4.9.2-1 > /dev/null 2>&1
+        sed -i 's|<address>MANAGER_IP</address>|<address>wazuh-manager</address>|g' /var/ossec/etc/ossec.conf
+        # Add auth.log + syslog monitoring
+        sed -i '/<\/ossec_config>/i \  <localfile>\n    <log_format>syslog<\/log_format>\n    <location>\/var\/log\/auth.log<\/location>\n  <\/localfile>\n  <localfile>\n    <log_format>syslog<\/log_format>\n    <location>\/var\/log\/syslog<\/location>\n  <\/localfile>' /var/ossec/etc/ossec.conf
+        # Start rsyslog for SSH logging
+        rsyslogd
+        mkdir -p /run/sshd && echo 'root:testpassword' | chpasswd
+        echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config
+        /usr/sbin/sshd
+        /var/ossec/bin/wazuh-control start
+        sleep infinity
+    networks:
+      - soar-net
+    depends_on:
+      wazuh-manager:
+        condition: service_started
+
   mailpit:
     image: axllent/mailpit
     hostname: mailpit
